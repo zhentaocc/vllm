@@ -208,14 +208,15 @@ def test_fused_sigmoid_gating_delta_rule_update_spec(
     )
 
 
-@pytest.mark.parametrize("num_reqs", [1, 5])
+@pytest.mark.parametrize("num_reqs", [1, 5, 16])
 @pytest.mark.parametrize("num_speculative_tokens", [1, 3, 7])
 def test_fused_sigmoid_gating_delta_rule_update_defer_spec_state(
     num_reqs: int,
     num_speculative_tokens: int,
 ) -> None:
-    """Deferred spec states give the same outputs, step after step, as states
-    stored after every token."""
+    """Deferred spec states give exactly the outputs and first-token states of
+    states stored after every token, step after step, also while requests
+    move between running alone and in a batch."""
     torch.set_default_device(DEVICE)
     set_random_seed(0)
     num_k_heads, num_v_heads, head_dim = 16, 32, 128
@@ -231,23 +232,31 @@ def test_fused_sigmoid_gating_delta_rule_update_defer_spec_state(
         num_reqs, max_query_len
     )
     query_lens = [1] * num_reqs
-    for step in range(8):
-        # Accept a prefix of the previous step's tokens, then run a new step
-        # of random length.
+    replayed = 0
+    for step in range(10):
+        # Odd steps run one request alone, taking turns.
+        reqs = list(range(num_reqs)) if step % 2 == 0 else [(step // 2) % num_reqs]
+        # Accept a prefix of each request's previous tokens, then run a new
+        # step of random length.
         num_accepted_tokens = torch.tensor(
-            [int(torch.randint(1, n + 1, ())) for n in query_lens],
+            [
+                1 if step == 0 else int(torch.randint(1, query_lens[r] + 1, ()))
+                for r in reqs
+            ],
             dtype=torch.int32,
         )
-        if step == 0:
-            num_accepted_tokens.fill_(1)
-        query_lens = torch.randint(1, max_query_len + 1, (num_reqs,)).tolist()
-        num_tokens = sum(query_lens)
-        cu_seqlens = torch.tensor([0] + query_lens).cumsum(0).to(torch.int32)
+        replayed += int((num_accepted_tokens > 1).sum())
+        lens = torch.randint(1, max_query_len + 1, (len(reqs),)).tolist()
+        for r, n in zip(reqs, lens):
+            query_lens[r] = n
+        num_tokens = sum(lens)
+        cu_seqlens = torch.tensor([0] + lens).cumsum(0).to(torch.int32)
         q = torch.randn(1, num_tokens, num_k_heads, head_dim, dtype=torch.bfloat16)
         k = torch.randn(1, num_tokens, num_k_heads, head_dim, dtype=torch.bfloat16)
         v = torch.randn(1, num_tokens, num_v_heads, head_dim, dtype=torch.bfloat16)
         a = torch.randn(num_tokens, num_v_heads, dtype=torch.bfloat16)
         b = torch.randn(num_tokens, num_v_heads, dtype=torch.bfloat16)
+        indices = state_indices[reqs].contiguous()
         outs = [
             fused_sigmoid_gating_delta_rule_update(
                 A_log=A_log,
@@ -260,24 +269,19 @@ def test_fused_sigmoid_gating_delta_rule_update_defer_spec_state(
                 initial_state=state,
                 inplace_final_state=True,
                 cu_seqlens=cu_seqlens,
-                ssm_state_indices=state_indices,
+                ssm_state_indices=indices,
                 num_accepted_tokens=num_accepted_tokens,
                 use_qk_l2norm_in_kernel=True,
                 defer_spec_state=defer,
             )[0]
             for state, defer in ((ssm_state, False), (ssm_state_defer, True))
         ]
-        # The modes differ only in launch configuration, hence in the order
-        # of their reductions.
-        torch.testing.assert_close(outs[1], outs[0], atol=2e-3, rtol=2e-3)
+        assert torch.equal(outs[1], outs[0])
         # Slot 0 holds the state after the first token in both modes.
-        first_slots = state_indices[:, 0].long()
-        torch.testing.assert_close(
-            ssm_state_defer[first_slots],
-            ssm_state[first_slots],
-            atol=1e-4,
-            rtol=1e-4,
-        )
+        first_slots = indices[:, 0].long()
+        assert torch.equal(ssm_state_defer[first_slots], ssm_state[first_slots])
+    # Steps that accepted drafts replayed their records.
+    assert replayed > 0
 
 
 @pytest.mark.parametrize(
