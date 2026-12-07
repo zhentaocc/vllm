@@ -221,8 +221,13 @@ def _select_fused_quant_cfg(M: int, N: int, K: int):
     """Tile config with the activation quant fused (M <= 16), or None to
     quantize separately.
     """
-    if K == 2048 and M <= 4:
-        return 16, 32, 512, 4, 3
+    if K == 2048 and M <= 8:
+        # One whole-K step per 16-wide N-tile: x is loaded and quantized once
+        # per program and nothing is pipelined. On MI355X (N=2048/2560) this
+        # is 0.8-2.6 us per call faster than the separate quant launch for
+        # M <= 8. At M = 9..16 the 16-row quant makes it break even, so
+        # those rows keep the separate quant.
+        return (16, 16, 2048, 2, 1) if M <= 2 else (16, 16, 2048, 4, 1)
     if K > 1024:
         return None
     if K == 1024:
