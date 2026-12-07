@@ -321,18 +321,20 @@ def fused_sigmoid_gating_delta_rule_update(
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    # The deferred mode does less memory traffic per token, so it is bound by
-    # the serial token loop and gains from more, smaller programs. BV fixes the
-    # record layout, so it must not change between steps; num_warps may, and a
-    # single sequence is too few programs for one warp each.
-    BK = triton.next_power_of_2(K)
-    BV = min(
-        triton.next_power_of_2(V), DEFER_SPEC_STATE_BV if defer_spec_state else 32
+    # FP32 spec decode uses one launch whether its states are deferred or not,
+    # with no FMA contraction, so both modes round alike at any N. BV also fixes
+    # the deferred record layout.
+    exact_spec = (
+        num_accepted_tokens is not None
+        and initial_state.dtype == torch.float32
+        and not is_kda
     )
+    BK = triton.next_power_of_2(K)
+    BV = min(triton.next_power_of_2(V), DEFER_SPEC_STATE_BV if exact_spec else 32)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
     num_stages = 3
-    num_warps = 1 if defer_spec_state and N > 1 else 4
+    num_warps = 1 if exact_spec else 4
 
     if cu_seqlens is not None and q.shape[0] != 1:
         raise ValueError(
@@ -415,6 +417,7 @@ def fused_sigmoid_gating_delta_rule_update(
         DEFER_SPEC_STATE=defer_spec_state,
         num_warps=num_warps,
         num_stages=num_stages,
+        enable_fp_fusion=not exact_spec,
     )
     o = o.squeeze(0)
     return o, final_state
