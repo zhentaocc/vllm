@@ -162,6 +162,8 @@ def test_rope_fusion_defaults_follow_rope_opt_in(
     MRoPE patterns match, unless the user disabled it."""
     from vllm._aiter_ops import rocm_aiter_ops
 
+    # Opt-in semantics only: the ROCm default-on is covered below.
+    monkeypatch.setenv("VLLM_ROCM_FUSE_QK_NORM_ROPE_KVCACHE", "0")
     monkeypatch.setattr(rocm_aiter_ops, "is_enabled", staticmethod(lambda: True))
     cfg = VllmConfig(
         compilation_config=CompilationConfig(
@@ -174,6 +176,44 @@ def test_rope_fusion_defaults_follow_rope_opt_in(
     assert pass_config.fuse_qk_norm_rope_kvcache is qk_norm_fused
     assert pass_config.fuse_rope_kvcache is rope_kv_fused
     assert ("+rotary_embedding" in cfg.compilation_config.custom_ops) is qk_norm_fused
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm(), reason="RoPE+KV-cache fusions are ROCm-only"
+)
+@pytest.mark.parametrize(
+    ("env", "cc_kwargs", "pass_kwargs", "fused", "partition"),
+    [
+        (None, {}, {}, True, True),
+        ("0", {}, {}, False, None),
+        (None, {"custom_ops": ["-rotary_embedding"]}, {}, False, None),
+        (None, {}, {"fuse_qk_norm_rope_kvcache": False}, False, None),
+        (None, {"use_inductor_graph_partition": False}, {}, False, False),
+    ],
+)
+def test_rocm_qk_norm_rope_kvcache_default_on(
+    env, cc_kwargs, pass_kwargs, fused, partition, monkeypatch
+):
+    """ROCm+AITER turns on the fused QK-norm + RoPE + KV-cache pass by default
+    (graph partition + RoPE custom op), but never over an explicit user
+    choice or VLLM_ROCM_FUSE_QK_NORM_ROPE_KVCACHE=0."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if env is None:
+        monkeypatch.delenv("VLLM_ROCM_FUSE_QK_NORM_ROPE_KVCACHE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ROCM_FUSE_QK_NORM_ROPE_KVCACHE", env)
+    monkeypatch.setattr(rocm_aiter_ops, "is_enabled", staticmethod(lambda: True))
+    cfg = VllmConfig(
+        compilation_config=CompilationConfig(
+            pass_config=PassConfig(**pass_kwargs), **cc_kwargs
+        )
+    )
+    cc = cfg.compilation_config
+    assert bool(cc.pass_config.fuse_qk_norm_rope_kvcache) is fused
+    assert ("+rotary_embedding" in cc.custom_ops) is fused
+    if partition is not None:
+        assert cc.use_inductor_graph_partition is partition
 
 
 # A separate process works around

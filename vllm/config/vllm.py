@@ -307,6 +307,34 @@ def enable_qk_norm_rope_kvcache(cfg: "VllmConfig") -> bool:
     return cc.uses_rope_kernel() and "-rotary_embedding" not in cc.custom_ops
 
 
+def maybe_default_rocm_qk_norm_rope_kvcache(cfg: "VllmConfig") -> None:
+    """ROCm+AITER: turn on the fused QK-norm + RoPE + KV-cache-update pass by
+    default. It needs the rotary_embedding custom op and inductor graph
+    partition; only fills fields the user left unset. Disable with
+    VLLM_ROCM_FUSE_QK_NORM_ROPE_KVCACHE=0."""
+    if os.environ.get("VLLM_ROCM_FUSE_QK_NORM_ROPE_KVCACHE", "1") == "0":
+        return
+    if not current_platform.is_rocm() or cfg.optimization_level < 2:
+        return
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not rocm_aiter_ops.is_enabled():
+        return
+    cc = cfg.compilation_config
+    if cc.mode != CompilationMode.VLLM_COMPILE or cc.backend not in ("", "inductor"):
+        return
+    if cc.pass_config.fuse_qk_norm_rope_kvcache is False:
+        return
+    if "-rotary_embedding" in cc.custom_ops:
+        return
+    if cc.use_inductor_graph_partition is None:
+        cc.use_inductor_graph_partition = True
+    if not cc.use_inductor_graph_partition:
+        return
+    if "+rotary_embedding" not in cc.custom_ops:
+        cc.custom_ops.append("+rotary_embedding")
+
+
 OPTIMIZATION_LEVEL_00 = {
     "compilation_config": {
         "pass_config": {
@@ -2062,6 +2090,7 @@ class VllmConfig:
         # After every fallback of the target's backend.
         self._sync_draft_all2all_backend()
 
+        maybe_default_rocm_qk_norm_rope_kvcache(self)
         default_config = OPTIMIZATION_LEVEL_TO_CONFIG[self.optimization_level]
         self._apply_optimization_level_defaults(default_config)
         cc = self.compilation_config
