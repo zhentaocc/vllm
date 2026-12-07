@@ -95,6 +95,22 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
             )
         return is_supported, reason
 
+    @staticmethod
+    def _can_write_output(output: torch.Tensor, hidden_states: torch.Tensor) -> bool:
+        if not rocm_aiter_ops.fused_moe_supports_output():
+            return False
+        if not output.is_contiguous() or output.shape != hidden_states.shape:
+            return False
+        # AITER zeroes `output` before stage 1 reads `hidden_states`.
+        o0 = output.untyped_storage().data_ptr() + output.storage_offset() * output.element_size()
+        h0 = (
+            hidden_states.untyped_storage().data_ptr()
+            + hidden_states.storage_offset() * hidden_states.element_size()
+        )
+        o1 = o0 + output.numel() * output.element_size()
+        h1 = h0 + hidden_states.numel() * hidden_states.element_size()
+        return o1 <= h0 or h1 <= o0
+
     def apply(
         self,
         output: torch.Tensor,
@@ -139,6 +155,27 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
         # call is captured under HIP graphs / torch.compile (a direct
         # ``aiter.fused_moe`` is opaque to the dispatcher). aiter requires FP32
         # routing weights / INT32 ids.
+        if self._can_write_output(output, hidden_states):
+            # Let AITER write the result straight into the modular kernel's
+            # output (saves one [M, hidden] device copy per MoE layer).
+            rocm_aiter_ops.fused_moe_out(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights.to(torch.float32),
+                topk_ids.to(torch.int32),
+                expert_mask=expert_mask,
+                activation_method=activation_method,
+                quant_method=QuantType.per_1x32.value,
+                doweight_stage1=apply_router_weight_on_input,
+                w1_scale=self.w1_scale_val,
+                w2_scale=self.w2_scale_val,
+                gate_mode=GateMode.INTERLEAVE.value,
+                swiglu_limit=swiglu_limit,
+            )
+            return
+
         out = rocm_aiter_ops.fused_moe(
             hidden_states,
             w1,
