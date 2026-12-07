@@ -1,0 +1,625 @@
+diff --git a/aiter/dist/device_communicators/custom_all_reduce.py b/aiter/dist/device_communicators/custom_all_reduce.py
+index 00e0ec7..8ad4443 100644
+--- a/aiter/dist/device_communicators/custom_all_reduce.py
++++ b/aiter/dist/device_communicators/custom_all_reduce.py
+@@ -4551,6 +4551,89 @@ class CustomAllreduce:
+             hadamard_rotate=hadamard_rotate,
+         )
+ 
++    def fused_ar_rms_mxfp8_quant(
++        self,
++        inp: torch.Tensor,
++        res_inp: torch.Tensor,
++        *,
++        w: torch.Tensor,
++        eps: float,
++        registered: bool = False,
++        use_1stage: bool = False,
++        emit_bf16: bool = False,
++        gemma_norm: bool = False,
++    ):
++        """AR + add + RMSNorm + MXFP8 (OCP e4m3fn + E8M0 per 32, row-major
++        [M, K/32] uint8 scales). The quant input is the fp16/bf16-rounded
++        normed value, so the result equals fused_ar_rms followed by a
++        separate per-1x32 MXFP8 quant bit for bit. Returns
++        (q, res_out, scale[, bf16_out])."""
++        self._require_old_arch_fused_kernels("fused_ar_rms_mxfp8_quant")
++        K = inp.shape[-1]
++        res_out = torch.empty_like(inp)
++        out = torch.empty(inp.shape, dtype=torch.float8_e4m3fn, device=inp.device)
++        scale_out = torch.empty(
++            inp.shape[:-1] + (K // 32,), dtype=torch.uint8, device=inp.device
++        )
++        bf16_out = None
++        bf16_ptr = 0
++        if emit_bf16:
++            bf16_out = torch.empty_like(inp)
++            bf16_ptr = int(bf16_out.data_ptr())
++        reg = 0 if registered else self._pool["input"].data_ptr
++        reg_bytes = 0 if registered else self._pool["input"].max_size
++        ops.fused_allreduce_rmsnorm_mxfp8_quant(
++            self._ptr,
++            inp,
++            res_inp,
++            res_out,
++            out,
++            scale_out,
++            w,
++            eps,
++            reg,
++            reg_bytes,
++            use_1stage,
++            bf16_ptr,
++            gemma_norm,
++        )
++        if emit_bf16:
++            return out, res_out, scale_out, bf16_out
++        return out, res_out, scale_out
++
++    def custom_fused_ar_rms_mxfp8_quant(
++        self,
++        input: torch.Tensor,
++        residual_inp: torch.Tensor,
++        weight: torch.Tensor,
++        eps: float,
++        use_1stage: bool = False,
++        emit_bf16: bool = False,
++        gemma_norm: bool = False,
++    ):
++        if self.disabled or not self.should_custom_ar(input):
++            return None
++        if self._IS_CAPTURING and not torch.cuda.is_current_stream_capturing():
++            K = input.shape[-1]
++            dummy = (
++                torch.zeros(input.shape, dtype=torch.float8_e4m3fn, device=input.device),
++                torch.zeros_like(input),
++                torch.zeros(
++                    input.shape[:-1] + (K // 32,), dtype=torch.uint8, device=input.device
++                ),
++            )
++            return dummy + (torch.zeros_like(input),) if emit_bf16 else dummy
++        return self.fused_ar_rms_mxfp8_quant(
++            input,
++            residual_inp,
++            w=weight,
++            eps=eps,
++            registered=self._IS_CAPTURING and self._capture_registered(input),
++            use_1stage=use_1stage,
++            emit_bf16=emit_bf16,
++            gemma_norm=gemma_norm,
++        )
++
+     def _sync_peers_before_free(self):
+         # gfx1250 two-stage fused AR + RMSNorm has no end barrier, so a slower
+         # peer's stage 2 may still read this rank's meta buffer after this
+diff --git a/aiter/ops/custom_all_reduce.py b/aiter/ops/custom_all_reduce.py
+index 5547cce..aa363ff 100644
+--- a/aiter/ops/custom_all_reduce.py
++++ b/aiter/ops/custom_all_reduce.py
+@@ -215,6 +215,24 @@ def fused_allreduce_rmsnorm_mxfp4_quant(
+ ) -> None: ...
+ 
+ 
++@compile_ops("module_custom_all_reduce", develop=True)
++def fused_allreduce_rmsnorm_mxfp8_quant(
++    _fa: int,
++    inp: torch.Tensor,
++    res_inp: torch.Tensor,
++    res_out: torch.Tensor,
++    out: torch.Tensor,
++    scale_out: torch.Tensor,
++    w: torch.Tensor,
++    eps: float,
++    reg_ptr: int,
++    reg_bytes: int,
++    use_1stage: bool,
++    bf16_out_ptr: int = 0,
++    gemma_norm: bool = False,
++) -> None: ...
++
++
+ @compile_ops("module_custom_all_reduce", develop=True)
+ def fused_qknorm_allreduce(
+     _fa: int,
+diff --git a/aiter_meta/csrc/include/custom_all_reduce.cuh b/aiter_meta/csrc/include/custom_all_reduce.cuh
+index 8452d8d..bcd3788 100644
+--- a/aiter_meta/csrc/include/custom_all_reduce.cuh
++++ b/aiter_meta/csrc/include/custom_all_reduce.cuh
+@@ -2811,6 +2811,231 @@ void allreduce_fusion_kernel_2stage_mxfp4_launcher(
+             size, hidden_dim, eps, bf16_output);
+ }
+ 
++// ---------------------------------------------------------------------------
++// MXFP8 (OCP E4M3 values + E8M0 scale per 32 elements) epilogue for the plain
++// fused AR + add + RMSNorm kernels (1-stage and reduce-scatter + local norm).
++// The quant runs on the T-rounded (bf16/fp16) normed value, so q and scale are
++// bit-identical to fused_allreduce_rmsnorm's T output followed by a separate
++// per-1x32 MXFP8 quant:
++//   sb = clamp(ceil(log2(max(amax, FLT_MIN) / 448)) + 127, 0, 254)
++//   q  = e4m3fn_rne(x * 2^(127 - sb))
++// Scales are row-major [m, n / 32] uint8.
++// ---------------------------------------------------------------------------
++__device__ __forceinline__ uint32_t ar_mxfp8_scale_e8m0(float amax)
++{
++    amax = fmaxf(amax, 1.17549435e-38f);
++    // amax = mant * 2^e2 with mant in [0.5, 1), and 448 = 0.875 * 2^9, so
++    // ceil(log2(amax / 448)) = e2 - 9 + (mant > 0.875). Exact, no log2/div.
++    uint32_t u   = __builtin_bit_cast(uint32_t, amax);
++    int e2       = (int)((u >> 23) & 0xFFu) - 126;
++    int e        = e2 - 9 + ((u & 0x7FFFFFu) > 0x600000u ? 1 : 0);
++    int sb       = e + 127;
++    sb           = sb < 0 ? 0 : (sb > 254 ? 254 : sb);
++    return (uint32_t)sb;
++}
++
++// One call per PACK_SIZE-element pack; 32 / PACK_SIZE consecutive lanes form a
++// group. Every lane of the wave must call it (it shuffles); `active` only gates
++// the stores. q_out points at the pack's first byte, scale_ptr at its group's
++// scale byte.
++template <typename T, int PACK_SIZE, typename P>
++__device__ __forceinline__ void ar_mxfp8_quant_store(const P& normed,
++                                                     uint8_t* __restrict__ q_out,
++                                                     uint8_t* __restrict__ scale_ptr,
++                                                     bool active)
++{
++    static_assert(PACK_SIZE % 4 == 0 && 32 % PACK_SIZE == 0);
++    constexpr int TPG = 32 / PACK_SIZE;
++    float v[PACK_SIZE];
++    float amax = 0.f;
++#pragma unroll
++    for(int i = 0; i < PACK_SIZE; ++i)
++    {
++        v[i] = upcast_s(normed[i]);
++        amax = fmaxf(amax, fabsf(v[i]));
++    }
++#pragma unroll
++    for(int s = TPG / 2; s > 0; s >>= 1)
++        amax = fmaxf(amax, __shfl_xor(amax, s, TPG));
++    const uint32_t sb = ar_mxfp8_scale_e8m0(amax);
++    const float r     = __builtin_bit_cast(float, (254u - sb) << 23); // 2^(127-sb)
++    if(!active)
++        return;
++#if defined(__gfx950__) || !defined(__HIP_DEVICE_COMPILE__)
++#pragma unroll
++    for(int j = 0; j < PACK_SIZE / 4; ++j)
++    {
++        int p = __builtin_amdgcn_cvt_pk_fp8_f32(v[4 * j] * r, v[4 * j + 1] * r, 0, false);
++        p     = __builtin_amdgcn_cvt_pk_fp8_f32(v[4 * j + 2] * r, v[4 * j + 3] * r, p, true);
++        reinterpret_cast<uint32_t*>(q_out)[j] = (uint32_t)p;
++    }
++#else
++    __builtin_trap(); // OCP e4m3fn conversion needs gfx950
++#endif
++    if((threadIdx.x % TPG) == 0)
++        *scale_ptr = (uint8_t)sb;
++}
++
++// 1-stage AR + add + RMSNorm + MXFP8. Same numerics as
++// allreduce_fusion_kernel_1stage<T, T, ...> (input/out hidden == hidden).
++template <typename T, int ngpus, bool GEMMA_NORM = false>
++__global__ void __launch_bounds__(1024, 1)
++    allreduce_fusion_kernel_1stage_mxfp8(RankData* _dp,
++                                         RankSignals sg,
++                                         Signal* self_sg,
++                                         int rank,
++                                         T* __restrict__ residual_inp,
++                                         T* __restrict__ residual_out,
++                                         uint8_t* __restrict__ q_out,
++                                         uint8_t* __restrict__ scale_out,
++                                         T* __restrict__ weight,
++                                         int size,
++                                         int hidden_dim,
++                                         float eps,
++                                         T* __restrict__ bf16_output)
++{
++    constexpr int pack_size = 16 / sizeof(T);
++    int block_size          = hidden_dim / pack_size;
++    bool active             = (int)threadIdx.x < block_size;
++    using P                 = typename opus::vector_t<T, pack_size>;
++    using A                 = typename opus::vector_t<opus::fp32_t, pack_size>;
++    int token_num           = size / hidden_dim;
++    int access_id_in_token  = threadIdx.x * pack_size;
++    const P* ptrs[ngpus];
++#pragma unroll
++    for(int i = 0; i < ngpus; ++i)
++        ptrs[i] = (const P*)_dp->ptrs[i];
++    start_sync<ngpus>(sg, self_sg, rank);
++    for(int tidx = blockIdx.x; tidx < token_num; tidx += gridDim.x)
++    {
++        int idx = tidx * hidden_dim + access_id_in_token;
++        A acc{};
++        P vec{};
++        P weight_p{};
++        if(active)
++        {
++            vec = ptrs[0][idx / pack_size];
++#pragma unroll
++            for(int v = 0; v < pack_size; ++v)
++                acc[v] = upcast_s(vec[v]);
++#pragma unroll
++            for(int r = 1; r < ngpus; ++r)
++            {
++                vec = ptrs[r][idx / pack_size];
++#pragma unroll
++                for(int v = 0; v < pack_size; ++v)
++                    acc[v] += upcast_s(vec[v]);
++            }
++#pragma unroll
++            for(int v = 0; v < pack_size; ++v)
++                acc[v] = upcast_s(downcast_s<T>(acc[v]));
++            P res = *reinterpret_cast<P*>(residual_inp + idx);
++#pragma unroll
++            for(int v = 0; v < pack_size; ++v)
++                acc[v] += upcast_s(res[v]);
++#pragma unroll
++            for(int v = 0; v < pack_size; ++v)
++                vec[v] = downcast_s<T>(acc[v]);
++            *reinterpret_cast<P*>(residual_out + idx) = vec;
++            weight_p = *reinterpret_cast<P*>(weight + access_id_in_token);
++        }
++        int padded_block_size = (int)blockDim.x;
++        P out;
++        ar_fusion_epilogue_rms_norm<P, A, P, T, pack_size, 32, GEMMA_NORM>(
++            out, acc, weight_p, eps, hidden_dim, padded_block_size);
++        if(bf16_output != nullptr && active)
++            *reinterpret_cast<P*>(bf16_output + idx) = out;
++        ar_mxfp8_quant_store<T, pack_size>(out, q_out + idx, scale_out + idx / 32, active);
++    }
++    end_sync<ngpus, true>(sg, self_sg, rank);
++}
++
++// Stage 2 of the split path (after reduce_scatter_cross_device_store): add +
++// RMSNorm + MXFP8. Same numerics as local_device_load_rmsnorm(_naive)<..., ROW_OPTS=false>
++// with out_hidden_dim == n.
++template <typename T, int tnum, int n_loop, bool GEMMA_NORM = false>
++__global__ void __launch_bounds__(tnum, 1)
++    local_device_load_rmsnorm_mxfp8(RankSignals sg,
++                                    T* __restrict__ residual_inp,
++                                    T* __restrict__ residual_out,
++                                    T* __restrict__ results,
++                                    uint8_t* __restrict__ q_out,
++                                    uint8_t* __restrict__ scale_out,
++                                    T* __restrict__ weight,
++                                    float eps,
++                                    int rank,
++                                    int m,
++                                    int n)
++{
++    constexpr int pack_size = 16 / sizeof(T);
++    using P                 = typename opus::vector_t<T, pack_size>;
++    using A                 = typename opus::vector_t<opus::fp32_t, pack_size>;
++    __shared__ float smem[tnum];
++    P* tmps           = get_tmp_buf<P>(sg.signals[rank]);
++    int in_pack_count = n / pack_size;
++
++    for(int bid = blockIdx.x; bid < m; bid += gridDim.x)
++    {
++        float square_sum = 0.0f;
++        A rms_inp_f32[n_loop];
++        P w_arr[n_loop];
++#pragma unroll
++        for(int n_iter = 0; n_iter < n_loop; ++n_iter)
++        {
++            if(n_iter * tnum + threadIdx.x < in_pack_count)
++            {
++                int read_idx        = bid * in_pack_count + n_iter * tnum + threadIdx.x;
++                P reduce_out_pack   = tmps[read_idx];
++                P residual_inp_pack = *(reinterpret_cast<P*>(residual_inp) + read_idx);
++                w_arr[n_iter] = *(reinterpret_cast<P*>(weight) + n_iter * tnum + threadIdx.x);
++                A reduce_pack;
++#pragma unroll
++                for(int i = 0; i < pack_size; ++i)
++                {
++                    float rms_inp = upcast_s(reduce_out_pack[i]);
++                    rms_inp += upcast_s(residual_inp_pack[i]);
++                    rms_inp_f32[n_iter][i] = rms_inp;
++                    reduce_pack[i]         = rms_inp * rms_inp;
++                }
++                square_sum += packReduce<AddFunctor, float, pack_size>(reduce_pack);
++            }
++        }
++        smem[threadIdx.x] = square_sum;
++        __syncthreads();
++        smemReduceSum<tnum>(&smem[0]);
++        square_sum  = smem[0];
++        float denom = rsqrtf(square_sum / n + eps);
++#pragma unroll
++        for(int n_iter = 0; n_iter < n_loop; ++n_iter)
++        {
++            int pack_idx = n_iter * tnum + threadIdx.x;
++            bool valid   = pack_idx < in_pack_count;
++            P rmsnorm_rslt{};
++            if(valid)
++            {
++                P rmsnorm_inp;
++#pragma unroll
++                for(int i = 0; i < pack_size; ++i)
++                {
++                    float x_f32 = rms_inp_f32[n_iter][i];
++                    float w_f32 = upcast_s(w_arr[n_iter][i]);
++                    if constexpr(GEMMA_NORM)
++                        w_f32 += 1.0f;
++                    rmsnorm_inp[i]  = downcast_s<T>(x_f32);
++                    rmsnorm_rslt[i] = downcast_s<T>(x_f32 * w_f32 * denom);
++                }
++                int write_idx = bid * in_pack_count + pack_idx;
++                if(results != nullptr)
++                    *(reinterpret_cast<P*>(results) + write_idx) = rmsnorm_rslt;
++                *(reinterpret_cast<P*>(residual_out) + write_idx) = rmsnorm_inp;
++            }
++            int elem = bid * n + pack_idx * pack_size;
++            ar_mxfp8_quant_store<T, pack_size>(
++                rmsnorm_rslt, q_out + elem, scale_out + elem / 32, valid);
++        }
++    }
++}
++
+ template <typename T, typename OutT, int NGPUS, bool GEMMA_NORM = false>
+ void allreduce_fusion_kernel_1stage_launcher(RankData* _dp,
+                                              RankSignals sg,
+@@ -6723,6 +6948,134 @@ void dispatchFusedAllReduceRMSNormQuantPerGroup(hipStream_t stream,
+ #undef DISPATCH_AR_FUSION_PG_KERNEL
+ }
+ 
++// AR + add + RMSNorm + MXFP8 (E4M3 + E8M0 per 32, row-major scales). Mirrors
++// the kernel choice of dispatchFusedAllReduceRMSNorm for unpadded rows, so the
++// quant input is bit-identical to that op's output: the 1-stage kernel when
++// use_1stage, otherwise reduce-scatter + local RMSNorm. The single-kernel
++// fused 2-stage (m <= kFusedArRms2StageMaxRows without use_1stage) has no
++// MXFP8 variant; callers must use the plain op plus a separate quant there.
++// bf16_output may be null (skip the T output).
++template <typename T>
++void dispatchFusedAllReduceRMSNormMXFP8(hipStream_t stream,
++                                        T* input,
++                                        T* residual_inp,
++                                        T* residual_out,
++                                        T* bf16_output,
++                                        uint8_t* q_out,
++                                        uint8_t* scale_out,
++                                        T* weight,
++                                        float eps,
++                                        int m,
++                                        int n,
++                                        bool use_1stage,
++                                        bool gemma_norm)
++{
++    constexpr int pack_size = 16 / sizeof(T);
++    static_assert(pack_size == 8, "MXFP8 fused AR+RMSNorm supports fp16/bf16 only");
++    const int n_packs = n / pack_size;
++    if(n % 32 != 0 || n_packs < 64 || n_packs > 1024)
++        throw std::runtime_error("fused allreduce rmsnorm mxfp8: unsupported hidden_dim n=" +
++                                 std::to_string(n));
++    const int size = m * n;
++    const int fused_block_size = n_packs;
++    const bool fused_2stage_would_run =
++        !use_1stage && m <= kFusedArRms2StageMaxRows && fused_block_size >= world_size_ &&
++        fused_block_size % world_size_ == 0 && fused_block_size % 32 == 0 &&
++        fused_block_size <= 1024;
++    if(fused_2stage_would_run)
++        throw std::runtime_error("fused allreduce rmsnorm mxfp8: m=" + std::to_string(m) +
++                                 " would take the fused 2-stage kernel, which has no MXFP8 "
++                                 "epilogue; use use_1stage or the unfused path");
++    RankData* ptrs = get_buffer_RD(stream, input);
++
++    if(use_1stage)
++    {
++        dim3 block((n_packs + 31) / 32 * 32);
++        dim3 grid(std::min(m, kMaxBlocks));
++#define MXFP8_1S(NG)                                                                        \
++    do                                                                                      \
++    {                                                                                       \
++        if(gemma_norm)                                                                      \
++            allreduce_fusion_kernel_1stage_mxfp8<T, NG, true><<<grid, block, 0, stream>>>(  \
++                ptrs, sg_, self_sg_, rank_, residual_inp, residual_out, q_out, scale_out,   \
++                weight, size, n, eps, bf16_output);                                         \
++        else                                                                                \
++            allreduce_fusion_kernel_1stage_mxfp8<T, NG, false><<<grid, block, 0, stream>>>( \
++                ptrs, sg_, self_sg_, rank_, residual_inp, residual_out, q_out, scale_out,   \
++                weight, size, n, eps, bf16_output);                                         \
++    } while(0)
++        switch(world_size_)
++        {
++        case 8: MXFP8_1S(8); break;
++        case 4: MXFP8_1S(4); break;
++        case 2: MXFP8_1S(2); break;
++        default:
++            throw std::runtime_error("fused allreduce rmsnorm mxfp8: unsupported world_size=" +
++                                     std::to_string(world_size_));
++        }
++#undef MXFP8_1S
++        return;
++    }
++
++    {
++        dim3 block(512);
++        int block_num = ((size / world_size_) + 512 - 1) / 512;
++        dim3 grid(std::min(block_num, 80));
++        switch(world_size_)
++        {
++        case 8:
++            reduce_scatter_cross_device_store<T, 8>
++                <<<grid, block, 0, stream>>>(ptrs, sg_, self_sg_, rank_, m, n, n);
++            break;
++        case 4:
++            reduce_scatter_cross_device_store<T, 4>
++                <<<grid, block, 0, stream>>>(ptrs, sg_, self_sg_, rank_, m, n, n);
++            break;
++        case 2:
++            reduce_scatter_cross_device_store<T, 2>
++                <<<grid, block, 0, stream>>>(ptrs, sg_, self_sg_, rank_, m, n, n);
++            break;
++        default:
++            throw std::runtime_error("fused allreduce rmsnorm mxfp8: unsupported world_size=" +
++                                     std::to_string(world_size_));
++        }
++    }
++
++    hipDevice_t dev;
++    hipDeviceProp_t dev_prop;
++    hipGetDevice(&dev);
++    hipGetDeviceProperties(&dev_prop, dev);
++    const int num_cu = dev_prop.multiProcessorCount;
++    auto launch_local = [&](auto kernel, int tnum) {
++        int occupancy = 1;
++        hipOccupancyMaxActiveBlocksPerMultiprocessor(
++            &occupancy, reinterpret_cast<const void*>(kernel), tnum, 0);
++        int grid = std::min(m, num_cu * occupancy);
++        hipLaunchKernelGGL(kernel, dim3(grid), dim3(tnum), 0, stream, sg_, residual_inp,
++                           residual_out, bf16_output, q_out, scale_out, weight, eps, rank_, m, n);
++    };
++#define MXFP8_LOCAL(TNUM, NLOOP)                                                     \
++    do                                                                               \
++    {                                                                                \
++        if(gemma_norm)                                                               \
++            launch_local(local_device_load_rmsnorm_mxfp8<T, TNUM, NLOOP, true>, TNUM);  \
++        else                                                                         \
++            launch_local(local_device_load_rmsnorm_mxfp8<T, TNUM, NLOOP, false>, TNUM); \
++    } while(0)
++    if(n_packs >= 256)
++    {
++        if(n_packs <= 512)
++            MXFP8_LOCAL(512, 1);
++        else
++            MXFP8_LOCAL(512, 2);
++    }
++    else
++    {
++        MXFP8_LOCAL(256, 1);
++    }
++#undef MXFP8_LOCAL
++}
++
+ template <typename T>
+ void dispatchFusedAllReduceRMSNormQuantMXFP4(hipStream_t stream,
+                                              T* input,
+diff --git a/aiter_meta/csrc/include/custom_all_reduce.h b/aiter_meta/csrc/include/custom_all_reduce.h
+index 00e34ca..af0c70e 100644
+--- a/aiter_meta/csrc/include/custom_all_reduce.h
++++ b/aiter_meta/csrc/include/custom_all_reduce.h
+@@ -163,6 +163,19 @@ void fused_allreduce_rmsnorm_mxfp4_quant(fptr_t _fa,
+                                          int64_t bf16_out_ptr = 0,
+                                          bool gemma_norm      = false,
+                                          bool hadamard_rotate = false);
++void fused_allreduce_rmsnorm_mxfp8_quant(fptr_t _fa,
++                                         const aiter_tensor_t& inp,
++                                         const aiter_tensor_t& res_inp,
++                                         const aiter_tensor_t& res_out,
++                                         const aiter_tensor_t& out,
++                                         const aiter_tensor_t& scale_out,
++                                         const aiter_tensor_t& w,
++                                         double eps,
++                                         int64_t reg_ptr,
++                                         int64_t reg_bytes,
++                                         bool use_1stage,
++                                         int64_t bf16_out_ptr = 0,
++                                         bool gemma_norm      = false);
+ void fused_qknorm_allreduce(fptr_t _fa,
+                             const aiter_tensor_t& qkv_in,
+                             const aiter_tensor_t& q_w,
+diff --git a/aiter_meta/csrc/include/rocm_ops.hpp b/aiter_meta/csrc/include/rocm_ops.hpp
+index 8e6a484..444358a 100644
+--- a/aiter_meta/csrc/include/rocm_ops.hpp
++++ b/aiter_meta/csrc/include/rocm_ops.hpp
+@@ -723,6 +723,21 @@ namespace py = pybind11;
+           py::arg("bf16_out_ptr")    = static_cast<int64_t>(0),                      \
+           py::arg("gemma_norm")      = false,                                        \
+           py::arg("hadamard_rotate") = false);                                       \
++    m.def("fused_allreduce_rmsnorm_mxfp8_quant",                                     \
++          &aiter::fused_allreduce_rmsnorm_mxfp8_quant,                               \
++          py::arg("_fa"),                                                            \
++          py::arg("inp"),                                                            \
++          py::arg("res_inp"),                                                        \
++          py::arg("res_out"),                                                        \
++          py::arg("out"),                                                            \
++          py::arg("scale_out"),                                                      \
++          py::arg("w"),                                                              \
++          py::arg("eps"),                                                            \
++          py::arg("reg_ptr"),                                                        \
++          py::arg("reg_bytes"),                                                      \
++          py::arg("use_1stage"),                                                     \
++          py::arg("bf16_out_ptr")    = static_cast<int64_t>(0),                      \
++          py::arg("gemma_norm")      = false);                                       \
+     m.def("fused_qknorm_allreduce",                                                  \
+           &aiter::fused_qknorm_allreduce,                                            \
+           py::arg("_fa"),                                                            \
+diff --git a/aiter_meta/csrc/kernels/custom_all_reduce.cu b/aiter_meta/csrc/kernels/custom_all_reduce.cu
+index 4245833..c118071 100644
+--- a/aiter_meta/csrc/kernels/custom_all_reduce.cu
++++ b/aiter_meta/csrc/kernels/custom_all_reduce.cu
+@@ -1242,6 +1242,76 @@ void fused_allreduce_rmsnorm_mxfp4_quant(fptr_t _fa,
+     }
+ }
+ 
++void fused_allreduce_rmsnorm_mxfp8_quant(fptr_t _fa,
++                                         const aiter_tensor_t& inp,
++                                         const aiter_tensor_t& res_inp,
++                                         const aiter_tensor_t& res_out,
++                                         const aiter_tensor_t& out,
++                                         const aiter_tensor_t& scale_out,
++                                         const aiter_tensor_t& w,
++                                         double eps,
++                                         int64_t reg_ptr,
++                                         int64_t reg_bytes,
++                                         bool use_1stage,
++                                         int64_t bf16_out_ptr,
++                                         bool gemma_norm)
++{
++    AITER_CHECK(get_gpu_arch() == "gfx950",
++                __func__,
++                " needs gfx950 (OCP e4m3fn hardware conversion)");
++    HipDeviceGuard device_guard(inp.device_id);
++    hipStream_t stream = aiter::getCurrentHIPStream();
++    auto dtype         = inp.dtype();
++    int64_t numel      = inp.numel();
++    int64_t data_bytes = numel * inp.element_size();
++    int n              = (int)w.numel();
++    int m              = (int)(numel / w.numel());
++
++    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
++
++    void* inp_ptr = inp.data_ptr();
++    if(reg_ptr != 0)
++    {
++        if(data_bytes > reg_bytes)
++            throw std::runtime_error("registered buffer is too small to contain the input");
++        HIP_CALL(hipMemcpyAsync((void*)reg_ptr, inp.data_ptr(), data_bytes,
++                                hipMemcpyDeviceToDevice, stream));
++        inp_ptr = (void*)reg_ptr;
++    }
++    void* bf16_out = reinterpret_cast<void*>(bf16_out_ptr);
++
++    switch(dtype)
++    {
++    case AITER_DTYPE_bf16:
++        fa->dispatchFusedAllReduceRMSNormMXFP8<opus::bf16_t>(
++            stream,
++            reinterpret_cast<opus::bf16_t*>(inp_ptr),
++            reinterpret_cast<opus::bf16_t*>(res_inp.data_ptr()),
++            reinterpret_cast<opus::bf16_t*>(res_out.data_ptr()),
++            reinterpret_cast<opus::bf16_t*>(bf16_out),
++            reinterpret_cast<uint8_t*>(out.data_ptr()),
++            reinterpret_cast<uint8_t*>(scale_out.data_ptr()),
++            reinterpret_cast<opus::bf16_t*>(w.data_ptr()),
++            (float)eps, m, n, use_1stage, gemma_norm);
++        break;
++    case AITER_DTYPE_fp16:
++        fa->dispatchFusedAllReduceRMSNormMXFP8<opus::fp16_t>(
++            stream,
++            reinterpret_cast<opus::fp16_t*>(inp_ptr),
++            reinterpret_cast<opus::fp16_t*>(res_inp.data_ptr()),
++            reinterpret_cast<opus::fp16_t*>(res_out.data_ptr()),
++            reinterpret_cast<opus::fp16_t*>(bf16_out),
++            reinterpret_cast<uint8_t*>(out.data_ptr()),
++            reinterpret_cast<uint8_t*>(scale_out.data_ptr()),
++            reinterpret_cast<opus::fp16_t*>(w.data_ptr()),
++            (float)eps, m, n, use_1stage, gemma_norm);
++        break;
++    default:
++        throw std::runtime_error(
++            "fused_allreduce_rmsnorm_mxfp8_quant only supports float16 and bfloat16");
++    }
++}
++
+ void fused_qknorm_allreduce(fptr_t _fa,
+                             const aiter_tensor_t& qkv_in,
+                             const aiter_tensor_t& q_w,
