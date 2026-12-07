@@ -399,6 +399,7 @@ def _rocm_aiter_fused_moe_impl(
     shared_w2_scale: torch.Tensor | None = None,
     shared_expert_id: int = -1,
     q_dtype_a: torch.dtype | None = None,
+    output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     has_shared_expert = _validate_rocm_aiter_fused_moe_shared_expert_args(
         shared_w1,
@@ -435,6 +436,10 @@ def _rocm_aiter_fused_moe_impl(
     if q_dtype_a is not None:
         # Explicit MXFP4/MXFP8 activation dtype; requires AITER >= 0.1.29.
         extra_kwargs["quant_dtype_a"] = q_dtype_a
+    if output is not None:
+        # aiter writes the result into `output` in place on the sort +
+        # accumulate paths (and copies into it on the others).
+        extra_kwargs["output"] = output
 
     return fused_moe(
         hidden_states,
@@ -497,6 +502,60 @@ def _rocm_aiter_fused_moe_fake(
     if output_dtype is not None:
         return torch.empty_like(hidden_states, dtype=output_dtype)
     return torch.empty_like(hidden_states)
+
+
+def _rocm_aiter_fused_moe_out_impl(
+    output: torch.Tensor,
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_mask: torch.Tensor | None = None,
+    activation_method: int = 0,
+    quant_method: int = 0,
+    doweight_stage1: bool = False,
+    w1_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    gate_mode: str = "",
+    swiglu_limit: float = 0.0,
+) -> None:
+    _rocm_aiter_fused_moe_impl(
+        hidden_states,
+        w1,
+        w2,
+        topk_weight,
+        topk_ids,
+        expert_mask,
+        activation_method,
+        quant_method,
+        doweight_stage1,
+        w1_scale,
+        w2_scale,
+        output_dtype=output.dtype,
+        gate_mode=gate_mode,
+        swiglu_limit=swiglu_limit,
+        output=output,
+    )
+
+
+def _rocm_aiter_fused_moe_out_fake(
+    output: torch.Tensor,
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_mask: torch.Tensor | None = None,
+    activation_method: int = 0,
+    quant_method: int = 0,
+    doweight_stage1: bool = False,
+    w1_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    gate_mode: str = "",
+    swiglu_limit: float = 0.0,
+) -> None:
+    return None
 
 
 def _rocm_aiter_asm_moe_tkw1_impl(
@@ -3366,6 +3425,17 @@ class rocm_aiter_ops:
     @classmethod
     @if_aiter_supported
     @functools.cache
+    def fused_moe_supports_output(cls) -> bool:
+        """Probe whether the installed aiter.fused_moe accepts `output`."""
+        import inspect
+
+        from aiter.fused_moe import fused_moe
+
+        return "output" in inspect.signature(fused_moe).parameters
+
+    @classmethod
+    @if_aiter_supported
+    @functools.cache
     def fused_moe_fp8_applies_swiglu_limit(cls) -> bool:
         """Probe whether AITER's FP8 SiLU MoE applies a finite `swiglu_limit`.
 
@@ -3639,6 +3709,14 @@ class rocm_aiter_ops:
                 op_func=_rocm_aiter_fused_moe_impl,
                 mutates_args=[],
                 fake_impl=_rocm_aiter_fused_moe_fake,
+                dispatch_key=current_platform.dispatch_key,
+            )
+
+            direct_register_custom_op(
+                op_name="rocm_aiter_fused_moe_out",
+                op_func=_rocm_aiter_fused_moe_out_impl,
+                mutates_args=["output"],
+                fake_impl=_rocm_aiter_fused_moe_out_fake,
                 dispatch_key=current_platform.dispatch_key,
             )
 
@@ -4261,6 +4339,41 @@ class rocm_aiter_ops:
             shared_w2_scale,
             shared_expert_id,
             q_dtype_a,
+        )
+
+    @staticmethod
+    def fused_moe_out(
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weight: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_mask: torch.Tensor | None = None,
+        activation_method: int = 0,
+        quant_method: int = 0,
+        doweight_stage1: bool = False,
+        w1_scale: torch.Tensor | None = None,
+        w2_scale: torch.Tensor | None = None,
+        gate_mode: str = "",
+        swiglu_limit: float = 0.0,
+    ) -> None:
+        """`fused_moe` that writes its result into `output` (no copy)."""
+        torch.ops.vllm.rocm_aiter_fused_moe_out(
+            output,
+            hidden_states,
+            w1,
+            w2,
+            topk_weight,
+            topk_ids,
+            expert_mask,
+            activation_method,
+            quant_method,
+            doweight_stage1,
+            w1_scale,
+            w2_scale,
+            gate_mode,
+            swiglu_limit,
         )
 
     @staticmethod
