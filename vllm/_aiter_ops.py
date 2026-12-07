@@ -1325,6 +1325,106 @@ def _rocm_aiter_fused_allreduce_rmsnorm_fake(
     return torch.empty_like(input_), torch.empty_like(residual)
 
 
+def _mxfp8_act_buffers(
+    input_: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    hidden_dim = input_.shape[-1]
+    return (
+        torch.empty(input_.shape, dtype=torch.float8_e4m3fn, device=input_.device),
+        torch.empty(
+            input_.shape[:-1] + (hidden_dim // 32,),
+            dtype=torch.uint8,
+            device=input_.device,
+        ),
+    )
+
+
+def _rocm_aiter_fused_allreduce_rmsnorm_mxfp8_impl(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    gemma_norm: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """AllReduce + add-RMSNorm whose output feeds an MXFP8 (OCP e4m3fn, E8M0
+    per 1x32, row-major [M, K / 32] scales) linear.
+
+    Returns ``(out, residual_out, x_q, x_scale)``. Which of ``out`` and
+    ``(x_q, x_scale)`` holds data depends on the token count, with the same
+    rule ``rocm_mxfp8_linear_prequant`` reads them by
+    (``mxfp8_prequant_reads_bf16``): rows the linear quantizes inside its own
+    GEMM get the bf16 ``out`` as before; the rest get the MXFP8 activation
+    written by the AR + RMSNorm kernel itself, bit-identical to
+    ``mxfp8_e4m3_quantize(out)``. The other output is left unwritten.
+    """
+    from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
+        mxfp8_prequant_reads_bf16,
+    )
+
+    hidden_dim = input_.shape[-1]
+    num_tokens = input_.numel() // hidden_dim
+    if mxfp8_prequant_reads_bf16(num_tokens, hidden_dim, input_.dtype):
+        out, residual_out = _rocm_aiter_fused_allreduce_rmsnorm_impl(
+            input_, residual, weight, epsilon, gemma_norm
+        )
+        return (out, residual_out, *_mxfp8_act_buffers(input_))
+
+    aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
+    assert aiter_ar is not None, "aiter allreduce must be initialized"
+    ca = aiter_ar.aiter_ca
+    use_1stage = aiter_ar.use_1stage_fused_ar_rms(input_)
+    fused_ok = (
+        hasattr(ca, "custom_fused_ar_rms_mxfp8_quant")
+        and hidden_dim % 32 == 0
+        # The two-stage path is reduce-scatter + local norm; aiter's separate
+        # fused two-stage kernel (not use_1stage, <= 80 tokens) has no MXFP8
+        # epilogue.
+        and (use_1stage or num_tokens > 80)
+    )
+    if fused_ok and not use_1stage:
+        from vllm.distributed import get_tp_group
+
+        qr_comm = getattr(get_tp_group().device_communicator, "qr_comm", None)
+        # QuickReduce takes these payloads in the bf16 op; keep it there.
+        fused_ok = qr_comm is None or getattr(qr_comm, "disabled", True)
+    if fused_ok:
+        result = ca.custom_fused_ar_rms_mxfp8_quant(
+            input_,
+            residual,
+            weight,
+            epsilon,
+            use_1stage=use_1stage,
+            gemma_norm=gemma_norm,
+        )
+        if result is not None:
+            x_q, residual_out, x_scale = result
+            return torch.empty_like(input_), residual_out, x_q, x_scale
+
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+
+    out, residual_out = _rocm_aiter_fused_allreduce_rmsnorm_impl(
+        input_, residual, weight, epsilon, gemma_norm
+    )
+    x_q, x_scale = mxfp8_e4m3_quantize(out)
+    return out, residual_out, x_q, x_scale
+
+
+def _rocm_aiter_fused_allreduce_rmsnorm_mxfp8_fake(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    gemma_norm: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(input_),
+        torch.empty_like(residual),
+        *_mxfp8_act_buffers(input_),
+    )
+
+
 def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_impl(
     input_: torch.Tensor,
     residual: torch.Tensor,
@@ -3377,6 +3477,12 @@ class rocm_aiter_ops:
             )
 
             direct_register_custom_op(
+                op_name="rocm_aiter_fused_allreduce_rmsnorm_mxfp8",
+                op_func=_rocm_aiter_fused_allreduce_rmsnorm_mxfp8_impl,
+                fake_impl=_rocm_aiter_fused_allreduce_rmsnorm_mxfp8_fake,
+            )
+
+            direct_register_custom_op(
                 op_name="rocm_aiter_fused_allreduce_rmsnorm_quant_per_group",
                 op_func=(_rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_impl),
                 fake_impl=(_rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_fake),
@@ -3469,6 +3575,10 @@ class rocm_aiter_ops:
     @staticmethod
     def get_fused_allreduce_rmsnorm_op() -> OpOverload:
         return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm.default
+
+    @staticmethod
+    def get_fused_allreduce_rmsnorm_mxfp8_op() -> OpOverload:
+        return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm_mxfp8.default
 
     @staticmethod
     def get_fused_allreduce_rmsnorm_quant_per_group_op() -> OpOverload:

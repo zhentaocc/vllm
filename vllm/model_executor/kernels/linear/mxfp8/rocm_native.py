@@ -317,6 +317,53 @@ direct_register_custom_op(
 )
 
 
+def mxfp8_prequant_reads_bf16(M: int, K: int, dtype: torch.dtype) -> bool:
+    """Whether ``rocm_mxfp8_linear`` quantizes an [M, K] activation inside its
+    GEMM (so a producer must hand it bf16) rather than through a separate
+    ``mxfp8_e4m3_quantize`` (so a producer may hand it MXFP8 directly)."""
+    return M <= 0 or (
+        M <= _FUSED_QUANT_MAX_M
+        and dtype == torch.bfloat16
+        and not envs.VLLM_BATCH_INVARIANT
+        and _select_fused_quant_cfg(M, 0, K) is not None
+    )
+
+
+def _rocm_mxfp8_linear_prequant_impl(
+    x: torch.Tensor,
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+) -> torch.Tensor:
+    """``rocm_mxfp8_linear`` for a producer that emits both forms of its
+    output (bf16 ``x``, or ``x_q``/``x_scale`` = ``mxfp8_e4m3_quantize(x)``)
+    and fills the one ``mxfp8_prequant_reads_bf16`` asks for."""
+    M, K = x.shape
+    if M == 0:
+        return x.new_empty((0, w.shape[0]))
+    if mxfp8_prequant_reads_bf16(M, K, x.dtype):
+        return _mxfp8_dot_scaled_linear(x, w, w_scale)
+    return _mxfp8_dot_scaled_gemm(x_q, x_scale, w, w_scale, x.dtype)
+
+
+def _rocm_mxfp8_linear_prequant_fake(
+    x: torch.Tensor,
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], w.shape[0]))
+
+
+direct_register_custom_op(
+    op_name="rocm_mxfp8_linear_prequant",
+    op_func=_rocm_mxfp8_linear_prequant_impl,
+    fake_impl=_rocm_mxfp8_linear_prequant_fake,
+)
+
+
 # gfx950's async-copy LDS (default in the triton 3.8 this branch pins) leaves no
 # room for num_stages=3 at BLOCK_K=256; use 2 there.
 _BK256_STAGES = 3
