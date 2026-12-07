@@ -14,6 +14,8 @@ Weights with 32x32 scale blocks (DeepSeek V4.1) run a block-scaled Triton GEMM,
 or AITER's tuned FlyDSL GEMMs on gfx950, on a weight preshuffled at load.
 """
 
+import os
+
 import torch
 
 import vllm.envs as envs
@@ -38,6 +40,7 @@ from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 from .rocm_block32_gemm import (
@@ -260,6 +263,63 @@ def _mxfp8_dot_scaled_gemm(
     out = torch.empty((M, N), dtype=out_dtype, device=x_q.device)
     _launch(x_q, x_scale, w, w_scale, out, *_select_cfg(M, N, K))
     return out
+
+
+# Opaque ops for the per-row path, as rocm_block32_gemm does for the block32 one:
+# _mxfp8_dot_scaled_linear / _gemm pick the fused-quant branch and the tile
+# config from the token count M. Called directly from a torch.compile'd
+# forward, that choice is made once at trace time (vLLM compiles in its profile
+# run, at max_num_batched_tokens), so every CUDA graph, decode included, runs
+# the large-M prefill tile. Behind an op the choice is made per call, with each
+# captured graph's own M.
+def _rocm_mxfp8_linear_impl(
+    x: torch.Tensor, w: torch.Tensor, w_scale: torch.Tensor
+) -> torch.Tensor:
+    if x.shape[0] == 0:
+        return x.new_empty((0, w.shape[0]))
+    return _mxfp8_dot_scaled_linear(x, w, w_scale)
+
+
+def _rocm_mxfp8_linear_fake(
+    x: torch.Tensor, w: torch.Tensor, w_scale: torch.Tensor
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], w.shape[0]))
+
+
+direct_register_custom_op(
+    op_name="rocm_mxfp8_linear",
+    op_func=_rocm_mxfp8_linear_impl,
+    fake_impl=_rocm_mxfp8_linear_fake,
+)
+
+
+def _rocm_mxfp8_gemm_impl(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    if x_q.shape[0] == 0:
+        return x_q.new_empty((0, w.shape[0]), dtype=out_dtype)
+    return _mxfp8_dot_scaled_gemm(x_q, x_scale, w, w_scale, out_dtype)
+
+
+def _rocm_mxfp8_gemm_fake(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return x_q.new_empty((x_q.shape[0], w.shape[0]), dtype=out_dtype)
+
+
+direct_register_custom_op(
+    op_name="rocm_mxfp8_gemm",
+    op_func=_rocm_mxfp8_gemm_impl,
+    fake_impl=_rocm_mxfp8_gemm_fake,
+)
 
 
 # gfx950's async-copy LDS (default in the triton 3.8 this branch pins) leaves no
@@ -519,7 +579,10 @@ class RocmDotScaledMxfp8LinearKernel(Mxfp8LinearKernel):
         weight_scale = layer.weight_scale.data[:N, :scale_k].contiguous()
         # rocm_mxfp8_block32_gemm's split-K varies with M.
         block_scale = (
-            None if envs.VLLM_BATCH_INVARIANT else _as_block32_scale(weight_scale)
+            None
+            if envs.VLLM_BATCH_INVARIANT
+            or os.environ.get("VLLM_ROCM_MXFP8_BLOCK32_SCALES", "1") == "0"
+            else _as_block32_scale(weight_scale)
         )
         if block_scale is not None:
             # Checkpoints with 32x32 scale blocks (DeepSeek V4/V4.1) get them
@@ -614,13 +677,15 @@ class RocmDotScaledMxfp8LinearKernel(Mxfp8LinearKernel):
                     getattr(layer, "weight_preshuffled", None),
                 )
         elif qa is not None:
-            out = _mxfp8_dot_scaled_gemm(
+            out = torch.ops.vllm.rocm_mxfp8_gemm(
                 x_q, x_scale, layer.weight, layer.weight_scale, out_dtype
             )
         elif layer.weight.element_size() >= 2:
             out = torch.nn.functional.linear(x2d, layer.weight.to(out_dtype))
         elif x2d.shape[-1] % _DOT_SCALED_K_ALIGN == 0:
-            out = _mxfp8_dot_scaled_linear(x2d, layer.weight, layer.weight_scale)
+            out = torch.ops.vllm.rocm_mxfp8_linear(
+                x2d, layer.weight, layer.weight_scale
+            )
         else:
             # process_weights_after_loading dequantizes these weights once, so
             # this runs only if it did not; dot_scaled would be invalid here.
