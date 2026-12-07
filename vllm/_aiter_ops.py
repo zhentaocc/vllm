@@ -30,6 +30,54 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def _kfd_gpu_cu_counts() -> set[int]:
+    """CU counts of the GPU nodes in the KFD topology (no HIP init)."""
+    counts: set[int] = set()
+    root = "/sys/class/kfd/kfd/topology/nodes"
+    try:
+        nodes = os.listdir(root)
+    except OSError:
+        return counts
+    for n in nodes:
+        try:
+            with open(os.path.join(root, n, "properties")) as f:
+                props = dict(line.split()[:2] for line in f if len(line.split()) >= 2)
+            simd = int(props.get("simd_count", 0))
+            per_cu = int(props.get("simd_per_cu", 0))
+        except (OSError, ValueError):
+            continue
+        if simd > 0 and per_cu > 0:
+            counts.add(simd // per_cu)
+    return counts
+
+
+def _drop_stale_cu_num_env() -> None:
+    """AITER keys its tuned GEMM/MoE tables on (gfx, cu_num) and takes cu_num
+    from the CU_NUM env var when set. Base images built for MI300X export
+    CU_NUM=304, which on MI350X/MI355X (256 CUs) makes every tuned gfx950
+    lookup miss. Drop CU_NUM when it matches none of the local GPUs so AITER
+    queries the real CU count."""
+    cu_env = os.environ.get("CU_NUM")
+    if not cu_env or not current_platform.is_rocm():
+        return
+    counts = _kfd_gpu_cu_counts()
+    try:
+        stale = bool(counts) and int(cu_env) not in counts
+    except ValueError:
+        stale = True
+    if stale:
+        logger.warning(
+            "Ignoring CU_NUM=%s: local GPUs have %s CUs (AITER tuned-config "
+            "lookups use the real CU count).",
+            cu_env,
+            sorted(counts),
+        )
+        os.environ.pop("CU_NUM", None)
+
+
+_drop_stale_cu_num_env()
+
 # fp8_dtype is not cached.
 # on ROCm the fp8_dtype always calls is_fp8_fnuz
 # which is a host op, so we cache it once here.
