@@ -7,6 +7,7 @@
 """
 
 import math
+import os
 
 import torch
 
@@ -23,6 +24,38 @@ logger = init_logger(__name__)
 
 _AITER_SWIGLU_ALPHA = 1.702
 _AITER_SWIGLU_BETA = 1.0
+
+# vLLM-shipped AITER fused-MoE tuned tables (merged after AITER's own table).
+_VLLM_AITER_FMOE_CONFIGS = ("tuned_fmoe_mxfp8_qwen3_30b_a3b_tp2_gfx950_cu256.csv",)
+_fmoe_configs_added = False
+
+
+def _add_vllm_tuned_fmoe_configs() -> None:
+    """Point AITER at vLLM's tuned MXFP8 fused-MoE tables before the first
+    fused_moe call (AITER caches the merged table on first lookup). An explicit
+    AITER_CONFIG_FMOE from the user wins; VLLM_ROCM_AITER_MXFP8_MOE_TUNED=0
+    disables."""
+    global _fmoe_configs_added
+    if _fmoe_configs_added:
+        return
+    _fmoe_configs_added = True
+    if os.environ.get("AITER_CONFIG_FMOE") or (
+        os.environ.get("VLLM_ROCM_AITER_MXFP8_MOE_TUNED", "1") == "0"
+    ):
+        return
+    try:
+        from aiter.jit.core import AITER_CONFIG_FMOE
+    except ImportError:
+        return
+    fused_moe_dir = os.path.dirname(os.path.dirname(__file__))
+    cfg_dir = os.path.join(fused_moe_dir, "configs", "aiter")
+    extra = [os.path.join(cfg_dir, f) for f in _VLLM_AITER_FMOE_CONFIGS]
+    extra = [f for f in extra if os.path.isfile(f)]
+    if extra:
+        os.environ["AITER_CONFIG_FMOE"] = os.pathsep.join([AITER_CONFIG_FMOE, *extra])
+        logger.info_once(
+            "AITER fused-MoE tuned tables: %s", os.environ["AITER_CONFIG_FMOE"]
+        )
 
 
 class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
@@ -129,6 +162,7 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
+        _add_vllm_tuned_fmoe_configs()
         from aiter import ActivationType, QuantType
         from aiter.ops.flydsl.moe_common import GateMode
 
