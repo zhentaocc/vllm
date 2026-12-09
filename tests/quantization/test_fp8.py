@@ -1005,6 +1005,20 @@ def test_kv_cache_scale_sync_to_host_copies():
     assert layer._v_scale_cpu.item() == pytest.approx(layer._v_scale.item())
 
 
+def test_kv_cache_host_scale_copies_stay_on_cpu():
+    """The *_scale_cpu copies must stay on the host even when the layer is
+    built under a device context, as model init does. A device copy turns
+    host reads of the scale into device syncs, which break CUDA graph capture
+    of the fused QK-norm + RoPE + KV-cache op with an fp8 KV cache.
+    """
+    layer = torch.nn.Module()
+    with torch.device("meta"):
+        set_default_quant_scales(layer, register_buffer=True)
+    assert layer._k_scale.device.type == "meta"
+    assert layer._k_scale_cpu.device.type == "cpu"
+    assert layer._v_scale_cpu.device.type == "cpu"
+
+
 @pytest.mark.skipif(
     not is_quant_method_supported("fp8"),
     reason="FP8 is not supported on this GPU type.",

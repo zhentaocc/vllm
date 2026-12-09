@@ -11,12 +11,14 @@
 """
 
 import math
+import os
 from typing import TYPE_CHECKING
 
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -45,8 +47,51 @@ from vllm.platforms import current_platform
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
+logger = init_logger(__name__)
+
 _AITER_SWIGLU_ALPHA = 1.702
 _AITER_SWIGLU_BETA = 1.0
+
+# vLLM-shipped AITER fused-MoE tuned tables (merged after AITER's own table).
+_VLLM_AITER_FMOE_CONFIGS = ("tuned_fmoe_mxfp8_qwen3_30b_a3b_tp2_gfx950_cu256.csv",)
+_fmoe_configs_added = False
+
+
+def _add_vllm_tuned_fmoe_configs() -> None:
+    """Point AITER at vLLM's tuned MXFP8 fused-MoE tables before the first
+    fused_moe call (AITER caches the merged table on first lookup). An explicit
+    AITER_CONFIG_FMOE from the user wins; VLLM_ROCM_AITER_MXFP8_MOE_TUNED=0
+    disables."""
+    global _fmoe_configs_added
+    if _fmoe_configs_added:
+        return
+    _fmoe_configs_added = True
+    if os.environ.get("AITER_CONFIG_FMOE") or (
+        os.environ.get("VLLM_ROCM_AITER_MXFP8_MOE_TUNED", "1") == "0"
+    ):
+        return
+    try:
+        from aiter.jit.core import AITER_CONFIG_FMOE
+    except ImportError:
+        return
+    # Setting AITER_CONFIG_FMOE stops AITER from merging its per-model tables
+    # under configs/model_configs/, so list them here as well.
+    base = [AITER_CONFIG_FMOE]
+    try:
+        from aiter.jit.core import model_config_files
+
+        base += model_config_files("tuned_fmoe")
+    except ImportError:
+        pass
+    fused_moe_dir = os.path.dirname(os.path.dirname(__file__))
+    cfg_dir = os.path.join(fused_moe_dir, "configs", "aiter")
+    extra = [os.path.join(cfg_dir, f) for f in _VLLM_AITER_FMOE_CONFIGS]
+    extra = [f for f in extra if os.path.isfile(f)]
+    if extra:
+        os.environ["AITER_CONFIG_FMOE"] = os.pathsep.join([*base, *extra])
+        logger.info_once(
+            "AITER fused-MoE tuned tables: %s", os.environ["AITER_CONFIG_FMOE"]
+        )
 
 
 class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
@@ -136,6 +181,25 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
             )
         return is_supported, reason
 
+    @staticmethod
+    def _can_write_output(output: torch.Tensor, hidden_states: torch.Tensor) -> bool:
+        if not rocm_aiter_ops.fused_moe_supports_output():
+            return False
+        if not output.is_contiguous() or output.shape != hidden_states.shape:
+            return False
+        # AITER zeroes `output` before stage 1 reads `hidden_states`.
+        o0 = (
+            output.untyped_storage().data_ptr()
+            + output.storage_offset() * output.element_size()
+        )
+        h0 = (
+            hidden_states.untyped_storage().data_ptr()
+            + hidden_states.storage_offset() * hidden_states.element_size()
+        )
+        o1 = o0 + output.numel() * output.element_size()
+        h1 = h0 + hidden_states.numel() * hidden_states.element_size()
+        return o1 <= h0 or h1 <= o0
+
     def apply(
         self,
         output: torch.Tensor,
@@ -154,6 +218,7 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
+        _add_vllm_tuned_fmoe_configs()
         from aiter import ActivationType, QuantType
         from aiter.ops.flydsl.moe_common import GateMode
 
@@ -180,6 +245,27 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
         # call is captured under HIP graphs / torch.compile (a direct
         # ``aiter.fused_moe`` is opaque to the dispatcher). aiter requires FP32
         # routing weights / INT32 ids.
+        if self._can_write_output(output, hidden_states):
+            # Let AITER write the result straight into the modular kernel's
+            # output (saves one [M, hidden] device copy per MoE layer).
+            rocm_aiter_ops.fused_moe_out(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights.to(torch.float32),
+                topk_ids.to(torch.int32),
+                expert_mask=expert_mask,
+                activation_method=activation_method,
+                quant_method=QuantType.per_1x32.value,
+                doweight_stage1=apply_router_weight_on_input,
+                w1_scale=self.w1_scale_val,
+                w2_scale=self.w2_scale_val,
+                gate_mode=GateMode.INTERLEAVE.value,
+                swiglu_limit=swiglu_limit,
+            )
+            return
+
         out = rocm_aiter_ops.fused_moe(
             hidden_states,
             w1,

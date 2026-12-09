@@ -30,6 +30,54 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def _kfd_gpu_cu_counts() -> set[int]:
+    """CU counts of the GPU nodes in the KFD topology (no HIP init)."""
+    counts: set[int] = set()
+    root = "/sys/class/kfd/kfd/topology/nodes"
+    try:
+        nodes = os.listdir(root)
+    except OSError:
+        return counts
+    for n in nodes:
+        try:
+            with open(os.path.join(root, n, "properties")) as f:
+                props = dict(line.split()[:2] for line in f if len(line.split()) >= 2)
+            simd = int(props.get("simd_count", 0))
+            per_cu = int(props.get("simd_per_cu", 0))
+        except (OSError, ValueError):
+            continue
+        if simd > 0 and per_cu > 0:
+            counts.add(simd // per_cu)
+    return counts
+
+
+def _drop_stale_cu_num_env() -> None:
+    """AITER keys its tuned GEMM/MoE tables on (gfx, cu_num) and takes cu_num
+    from the CU_NUM env var when set. Base images built for MI300X export
+    CU_NUM=304, which on MI350X/MI355X (256 CUs) makes every tuned gfx950
+    lookup miss. Drop CU_NUM when it matches none of the local GPUs so AITER
+    queries the real CU count."""
+    cu_env = os.environ.get("CU_NUM")
+    if not cu_env or not current_platform.is_rocm():
+        return
+    counts = _kfd_gpu_cu_counts()
+    try:
+        stale = bool(counts) and int(cu_env) not in counts
+    except ValueError:
+        stale = True
+    if stale:
+        logger.warning(
+            "Ignoring CU_NUM=%s: local GPUs have %s CUs (AITER tuned-config "
+            "lookups use the real CU count).",
+            cu_env,
+            sorted(counts),
+        )
+        os.environ.pop("CU_NUM", None)
+
+
+_drop_stale_cu_num_env()
+
 # fp8_dtype is not cached.
 # on ROCm the fp8_dtype always calls is_fp8_fnuz
 # which is a host op, so we cache it once here.
@@ -399,6 +447,7 @@ def _rocm_aiter_fused_moe_impl(
     shared_w2_scale: torch.Tensor | None = None,
     shared_expert_id: int = -1,
     q_dtype_a: torch.dtype | None = None,
+    output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     has_shared_expert = _validate_rocm_aiter_fused_moe_shared_expert_args(
         shared_w1,
@@ -435,6 +484,10 @@ def _rocm_aiter_fused_moe_impl(
     if q_dtype_a is not None:
         # Explicit MXFP4/MXFP8 activation dtype; requires AITER >= 0.1.29.
         extra_kwargs["quant_dtype_a"] = q_dtype_a
+    if output is not None:
+        # aiter writes the result into `output` in place on the sort +
+        # accumulate paths (and copies into it on the others).
+        extra_kwargs["output"] = output
 
     return fused_moe(
         hidden_states,
@@ -497,6 +550,60 @@ def _rocm_aiter_fused_moe_fake(
     if output_dtype is not None:
         return torch.empty_like(hidden_states, dtype=output_dtype)
     return torch.empty_like(hidden_states)
+
+
+def _rocm_aiter_fused_moe_out_impl(
+    output: torch.Tensor,
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_mask: torch.Tensor | None = None,
+    activation_method: int = 0,
+    quant_method: int = 0,
+    doweight_stage1: bool = False,
+    w1_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    gate_mode: str = "",
+    swiglu_limit: float = 0.0,
+) -> None:
+    _rocm_aiter_fused_moe_impl(
+        hidden_states,
+        w1,
+        w2,
+        topk_weight,
+        topk_ids,
+        expert_mask,
+        activation_method,
+        quant_method,
+        doweight_stage1,
+        w1_scale,
+        w2_scale,
+        output_dtype=output.dtype,
+        gate_mode=gate_mode,
+        swiglu_limit=swiglu_limit,
+        output=output,
+    )
+
+
+def _rocm_aiter_fused_moe_out_fake(
+    output: torch.Tensor,
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_mask: torch.Tensor | None = None,
+    activation_method: int = 0,
+    quant_method: int = 0,
+    doweight_stage1: bool = False,
+    w1_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    gate_mode: str = "",
+    swiglu_limit: float = 0.0,
+) -> None:
+    return None
 
 
 def _rocm_aiter_asm_moe_tkw1_impl(
@@ -1554,6 +1661,106 @@ def _rocm_aiter_fused_allreduce_rmsnorm_fake(
     gemma_norm: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.empty_like(input_), torch.empty_like(residual)
+
+
+def _mxfp8_act_buffers(
+    input_: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    hidden_dim = input_.shape[-1]
+    return (
+        torch.empty(input_.shape, dtype=torch.float8_e4m3fn, device=input_.device),
+        torch.empty(
+            input_.shape[:-1] + (hidden_dim // 32,),
+            dtype=torch.uint8,
+            device=input_.device,
+        ),
+    )
+
+
+def _rocm_aiter_fused_allreduce_rmsnorm_mxfp8_impl(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    gemma_norm: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """AllReduce + add-RMSNorm whose output feeds an MXFP8 (OCP e4m3fn, E8M0
+    per 1x32, row-major [M, K / 32] scales) linear.
+
+    Returns `(out, residual_out, x_q, x_scale)`. Which of `out` and
+    `(x_q, x_scale)` holds data depends on the token count, with the same
+    rule `rocm_mxfp8_linear_prequant` reads them by
+    (`mxfp8_prequant_reads_bf16`): rows the linear quantizes inside its own
+    GEMM get the bf16 `out` as before; the rest get the MXFP8 activation
+    written by the AR + RMSNorm kernel itself, bit-identical to
+    `mxfp8_e4m3_quantize(out)`. The other output is left unwritten.
+    """
+    from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
+        mxfp8_prequant_reads_bf16,
+    )
+
+    hidden_dim = input_.shape[-1]
+    num_tokens = input_.numel() // hidden_dim
+    if mxfp8_prequant_reads_bf16(num_tokens, hidden_dim, input_.dtype):
+        out, residual_out = _rocm_aiter_fused_allreduce_rmsnorm_impl(
+            input_, residual, weight, epsilon, gemma_norm
+        )
+        return (out, residual_out, *_mxfp8_act_buffers(input_))
+
+    aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
+    assert aiter_ar is not None, "aiter allreduce must be initialized"
+    ca = aiter_ar.aiter_ca
+    use_1stage = aiter_ar.use_1stage_fused_ar_rms(input_)
+    fused_ok = (
+        hasattr(ca, "custom_fused_ar_rms_mxfp8_quant")
+        and hidden_dim % 32 == 0
+        # The two-stage path is reduce-scatter + local norm; aiter's separate
+        # fused two-stage kernel (not use_1stage, <= 80 tokens) has no MXFP8
+        # epilogue.
+        and (use_1stage or num_tokens > 80)
+    )
+    if fused_ok and not use_1stage:
+        from vllm.distributed import get_tp_group
+
+        qr_comm = getattr(get_tp_group().device_communicator, "qr_comm", None)
+        # QuickReduce takes these payloads in the bf16 op; keep it there.
+        fused_ok = qr_comm is None or getattr(qr_comm, "disabled", True)
+    if fused_ok:
+        result = ca.custom_fused_ar_rms_mxfp8_quant(
+            input_,
+            residual,
+            weight,
+            epsilon,
+            use_1stage=use_1stage,
+            gemma_norm=gemma_norm,
+        )
+        if result is not None:
+            x_q, residual_out, x_scale = result
+            return torch.empty_like(input_), residual_out, x_q, x_scale
+
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+
+    out, residual_out = _rocm_aiter_fused_allreduce_rmsnorm_impl(
+        input_, residual, weight, epsilon, gemma_norm
+    )
+    x_q, x_scale = mxfp8_e4m3_quantize(out)
+    return out, residual_out, x_q, x_scale
+
+
+def _rocm_aiter_fused_allreduce_rmsnorm_mxfp8_fake(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    gemma_norm: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(input_),
+        torch.empty_like(residual),
+        *_mxfp8_act_buffers(input_),
+    )
 
 
 def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_impl(
@@ -3366,6 +3573,17 @@ class rocm_aiter_ops:
     @classmethod
     @if_aiter_supported
     @functools.cache
+    def fused_moe_supports_output(cls) -> bool:
+        """Probe whether the installed aiter.fused_moe accepts `output`."""
+        import inspect
+
+        from aiter.fused_moe import fused_moe
+
+        return "output" in inspect.signature(fused_moe).parameters
+
+    @classmethod
+    @if_aiter_supported
+    @functools.cache
     def fused_moe_fp8_applies_swiglu_limit(cls) -> bool:
         """Probe whether AITER's FP8 SiLU MoE applies a finite `swiglu_limit`.
 
@@ -3643,6 +3861,14 @@ class rocm_aiter_ops:
             )
 
             direct_register_custom_op(
+                op_name="rocm_aiter_fused_moe_out",
+                op_func=_rocm_aiter_fused_moe_out_impl,
+                mutates_args=["output"],
+                fake_impl=_rocm_aiter_fused_moe_out_fake,
+                dispatch_key=current_platform.dispatch_key,
+            )
+
+            direct_register_custom_op(
                 op_name="rocm_aiter_topk_softmax",
                 op_func=_rocm_aiter_topk_softmax_impl,
                 mutates_args=["topk_weights", "topk_indices", "token_expert_indices"],
@@ -3884,6 +4110,12 @@ class rocm_aiter_ops:
             )
 
             direct_register_custom_op(
+                op_name="rocm_aiter_fused_allreduce_rmsnorm_mxfp8",
+                op_func=_rocm_aiter_fused_allreduce_rmsnorm_mxfp8_impl,
+                fake_impl=_rocm_aiter_fused_allreduce_rmsnorm_mxfp8_fake,
+            )
+
+            direct_register_custom_op(
                 op_name="rocm_aiter_fused_allreduce_rmsnorm_quant_per_group",
                 op_func=(_rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_impl),
                 fake_impl=(_rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_fake),
@@ -3976,6 +4208,10 @@ class rocm_aiter_ops:
     @staticmethod
     def get_fused_allreduce_rmsnorm_op() -> OpOverload:
         return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm.default
+
+    @staticmethod
+    def get_fused_allreduce_rmsnorm_mxfp8_op() -> OpOverload:
+        return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm_mxfp8.default
 
     @staticmethod
     def get_fused_allreduce_rmsnorm_quant_per_group_op() -> OpOverload:
@@ -4261,6 +4497,41 @@ class rocm_aiter_ops:
             shared_w2_scale,
             shared_expert_id,
             q_dtype_a,
+        )
+
+    @staticmethod
+    def fused_moe_out(
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weight: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_mask: torch.Tensor | None = None,
+        activation_method: int = 0,
+        quant_method: int = 0,
+        doweight_stage1: bool = False,
+        w1_scale: torch.Tensor | None = None,
+        w2_scale: torch.Tensor | None = None,
+        gate_mode: str = "",
+        swiglu_limit: float = 0.0,
+    ) -> None:
+        """`fused_moe` that writes its result into `output` (no copy)."""
+        torch.ops.vllm.rocm_aiter_fused_moe_out(
+            output,
+            hidden_states,
+            w1,
+            w2,
+            topk_weight,
+            topk_ids,
+            expert_mask,
+            activation_method,
+            quant_method,
+            doweight_stage1,
+            w1_scale,
+            w2_scale,
+            gate_mode,
+            swiglu_limit,
         )
 
     @staticmethod

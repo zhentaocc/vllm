@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import os
 from importlib.util import find_spec
 from types import ModuleType
 from typing import Any
@@ -1540,6 +1541,97 @@ class AiterAllreduceFusedAddRMSNormGroupQuantWithIndexerPattern(
         return _replacement
 
 
+class AiterAllreduceFusedAddRMSNormMxfp8LinearPattern(  # ty: ignore[incompatible-method-override]
+    BasePattern, VllmPatternReplacement
+):
+    """`all_reduce -> fused_add_rms_norm -> rocm_mxfp8_linear`.
+
+    The gfx950 MXFP8 linear (`RocmDotScaledMxfp8LinearKernel`) quantizes its
+    bf16 activation with a separate `mxfp8_e4m3_quantize` launch above 8-16
+    tokens. Here the AR + add-RMSNorm kernel writes the MXFP8 activation
+    (e4m3fn + row-major E8M0 scales) itself and the linear reads it, so that
+    launch and the bf16 round trip go away. Bit-identical to the unfused
+    graph: the quant reads the same bf16-rounded normed values. At the token
+    counts where the linear fuses the quant into its GEMM instead, both ops
+    keep the bf16 hand-off (see `mxfp8_prequant_reads_bf16`).
+    """
+
+    K = 128
+
+    def __init__(self, epsilon: float, dtype: torch.dtype, device: str | None):
+        super().__init__(dtype, device)
+        self.epsilon = epsilon
+        self.FUSED_OP = rocm_aiter_ops.get_fused_allreduce_rmsnorm_mxfp8_op()
+
+    def get_inputs(self) -> list[torch.Tensor]:
+        k = self.K
+        return [
+            self.empty(5, k),  # residual
+            self.empty(5, k),  # input
+            self.empty(k),  # norm weight
+            torch.empty(16, k, dtype=torch.float8_e4m3fn, device=self.device),
+            torch.empty(16, k // 32, dtype=torch.uint8, device=self.device),
+        ]
+
+    @property
+    def pattern(self):
+        eps = self.epsilon
+
+        def _pattern(
+            residual: torch.Tensor,
+            input_: torch.Tensor,
+            weight: torch.Tensor,
+            w: torch.Tensor,
+            w_scale: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            allreduce_output = tensor_model_parallel_all_reduce(input_)
+            rms, residual_out = vllm.ir.ops.fused_add_rms_norm(
+                allreduce_output, residual, weight, eps
+            )
+            out = torch.ops.vllm.rocm_mxfp8_linear(rms, w, w_scale)
+            return out, residual_out
+
+        return _pattern
+
+    @property
+    def replacement(self):
+        eps = self.epsilon
+
+        def _replacement(
+            residual: torch.Tensor,
+            input_: torch.Tensor,
+            weight: torch.Tensor,
+            w: torch.Tensor,
+            w_scale: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            fused = self.FUSED_OP(
+                input_=input_,
+                residual=residual,
+                weight=weight.to(input_.dtype),
+                epsilon=eps,
+                gemma_norm=False,
+            )
+            out = torch.ops.vllm.rocm_mxfp8_linear_prequant(
+                fused[0], fused[2], fused[3], w, w_scale
+            )
+            return out, fused[1]
+
+        return _replacement
+
+
+def _mxfp8_linear_producer_fusion_available(ca_comm: Any) -> bool:
+    if not current_platform.is_rocm() or not current_platform.supports_mx():
+        return False
+    try:
+        # Registers torch.ops.vllm.rocm_mxfp8_linear(_prequant).
+        import vllm.model_executor.kernels.linear.mxfp8.rocm_native  # noqa: F401
+    except ImportError:
+        return False
+    return hasattr(torch.ops.vllm, "rocm_mxfp8_linear_prequant") and hasattr(
+        ca_comm.aiter_ca, "custom_fused_ar_rms_mxfp8_quant"
+    )
+
+
 class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
     def __init__(self, config: VllmConfig) -> None:
         super().__init__(config, "rocm_aiter_allreduce_fusion_pass")
@@ -1603,6 +1695,15 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
                 "FP8 quant fusion."
             )
 
+        mxfp8_fusion_env = os.environ.get("VLLM_ROCM_AR_RMS_MXFP8_FUSION", "1")
+        mxfp8_linear_fusion = (
+            mxfp8_fusion_env != "0" and _mxfp8_linear_producer_fusion_available(ca_comm)
+        )
+        logger.info_once(
+            "AITER AR+RMS+MXFP8-linear fusion: %s",
+            "on" if mxfp8_linear_fusion else "off",
+        )
+
         for epsilon in [1e-5, 1e-6]:
             # Quant-fused variants must register first so the pattern matcher
             # tries them before the AR+RMS-only variants. Otherwise the
@@ -1610,6 +1711,14 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
             # leaving the trailing quant op stranded as an unfused kernel.
             # Register larger subgraphs first (DeepSeek indexer fan-out, then
             # quant-only AR+RMS+quant, then Gemma AR+RMS, then AR+RMS-only).
+            if mxfp8_linear_fusion:
+                self.register(
+                    AiterAllreduceFusedAddRMSNormMxfp8LinearPattern(
+                        epsilon,
+                        self.model_dtype,
+                        self.device,
+                    )
+                )
             if supports_per_group_quant:
                 self.register(
                     AiterAllreduceFusedAddRMSNormGroupQuantWithIndexerPattern(
