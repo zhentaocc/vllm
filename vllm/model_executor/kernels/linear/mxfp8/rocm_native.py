@@ -38,6 +38,7 @@ from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 from .rocm_block32_gemm import (
@@ -260,6 +261,54 @@ def _mxfp8_dot_scaled_gemm(
     out = torch.empty((M, N), dtype=out_dtype, device=x_q.device)
     _launch(x_q, x_scale, w, w_scale, out, *_select_cfg(M, N, K))
     return out
+
+
+def _rocm_mxfp8_dot_scaled_linear_impl(
+    x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    return _mxfp8_dot_scaled_linear(x, weight, weight_scale)
+
+
+def _rocm_mxfp8_dot_scaled_linear_fake(
+    x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[0]))
+
+
+def _rocm_mxfp8_dot_scaled_gemm_impl(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return _mxfp8_dot_scaled_gemm(x_q, x_scale, weight, weight_scale, out_dtype)
+
+
+def _rocm_mxfp8_dot_scaled_gemm_fake(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return x_q.new_empty((x_q.shape[0], weight.shape[0]), dtype=out_dtype)
+
+
+# Opaque ops: the fused-quant branch and the tile both depend on the token
+# count M. Traced inline, torch.compile would bake in the branch and tile of
+# the M it compiled with (the max_num_batched_tokens profile run) for every M
+# of the (1, max) compile range, e.g. a 128x128 tile on a 1-token decode.
+direct_register_custom_op(
+    op_name="rocm_mxfp8_dot_scaled_linear",
+    op_func=_rocm_mxfp8_dot_scaled_linear_impl,
+    fake_impl=_rocm_mxfp8_dot_scaled_linear_fake,
+)
+direct_register_custom_op(
+    op_name="rocm_mxfp8_dot_scaled_gemm",
+    op_func=_rocm_mxfp8_dot_scaled_gemm_impl,
+    fake_impl=_rocm_mxfp8_dot_scaled_gemm_fake,
+)
 
 
 # gfx950's async-copy LDS (default in the triton 3.8 this branch pins) leaves no
@@ -614,13 +663,15 @@ class RocmDotScaledMxfp8LinearKernel(Mxfp8LinearKernel):
                     getattr(layer, "weight_preshuffled", None),
                 )
         elif qa is not None:
-            out = _mxfp8_dot_scaled_gemm(
+            out = torch.ops.vllm.rocm_mxfp8_dot_scaled_gemm(
                 x_q, x_scale, layer.weight, layer.weight_scale, out_dtype
             )
         elif layer.weight.element_size() >= 2:
             out = torch.nn.functional.linear(x2d, layer.weight.to(out_dtype))
         elif x2d.shape[-1] % _DOT_SCALED_K_ALIGN == 0:
-            out = _mxfp8_dot_scaled_linear(x2d, layer.weight, layer.weight_scale)
+            out = torch.ops.vllm.rocm_mxfp8_dot_scaled_linear(
+                x2d, layer.weight, layer.weight_scale
+            )
         else:
             # process_weights_after_loading dequantizes these weights once, so
             # this runs only if it did not; dot_scaled would be invalid here.

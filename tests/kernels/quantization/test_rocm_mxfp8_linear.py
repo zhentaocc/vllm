@@ -641,6 +641,123 @@ def test_rocm_mxfp8_fused_act_quant_bitwise_eq_unfused(monkeypatch, n, k, num_to
     )
 
 
+# Qwen3-30B-A3B MXFP8 at tensor_parallel=2: qkv_proj, o_proj.
+QWEN3_TP2_SHAPES = [(2560, 2048), (2048, 2048)]
+# vLLM traces its compiled forward once, in the profile run at
+# max_num_batched_tokens, and runs every token count on that graph with
+# Dynamo's guards dropped.
+_TRACE_TOKENS = 8192
+_RUNTIME_TOKENS = [1, 4, 8, 64, 256, _TRACE_TOKENS]
+
+
+def _record_launches(monkeypatch) -> list[tuple]:
+    """Record, per `_launch`, (activation quant fused in-kernel, *tile config)."""
+    from vllm.model_executor.kernels.linear.mxfp8 import rocm_native
+
+    launches: list[tuple] = []
+    real_launch = rocm_native._launch
+
+    def spy(x, x_scale, w, w_scale, out, *cfg):
+        launches.append((x_scale is None, *cfg))
+        return real_launch(x, x_scale, w, w_scale, out, *cfg)
+
+    monkeypatch.setattr(rocm_native, "_launch", spy)
+    return launches
+
+
+def _per_row_linear(n: int, k: int, prequant: bool):
+    """`x -> apply_weights(x)` on a per-row-scale layer; with `prequant` the
+    activation arrives MXFP8-quantized, as from a fused producer."""
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    layer = _make_layer(n, k, "cuda")
+    kernel = RocmDotScaledMxfp8LinearKernel(Mxfp8LinearLayerConfig(weight_shape=(n, k)))
+    kernel.process_weights_after_loading(layer)
+    assert layer.weight_scale.shape[0] == n, "expected the per-row-scale path"
+
+    def linear(x: torch.Tensor) -> torch.Tensor:
+        if prequant:
+            x_q, x_scale = mxfp8_e4m3_quantize(x)
+            x = QuantizedActivation(x_q, x_scale, x.dtype, x.shape, kMxfp8Dynamic)
+        return kernel.apply_weights(layer, x)
+
+    return linear
+
+
+def _compile_like_vllm(fn, graphs: list[torch.fx.GraphModule]):
+    """torch.compile one dynamic-shape graph with every guard dropped, as
+    vLLM's compile wrapper does; record the Dynamo graphs."""
+
+    def backend(gm: torch.fx.GraphModule, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    torch._dynamo.reset()
+    return torch.compile(
+        fn,
+        fullgraph=True,
+        dynamic=True,
+        backend=backend,
+        options={"guard_filter_fn": torch.compiler.skip_all_guards_unsafe},
+    )
+
+
+@pytest.mark.parametrize("prequant", [False, True], ids=["bf16", "mxfp8"])
+@torch.inference_mode()
+def test_rocm_mxfp8_linear_is_opaque_under_compile(prequant):
+    """The per-row dot_scaled GEMM reaches the compiled graph as one opaque op,
+    not as an inlined Triton launch whose token-count-dependent choices (fused
+    quant, tile) are taken once at trace time."""
+    n, k = QWEN3_TP2_SHAPES[1]
+    graphs: list[torch.fx.GraphModule] = []
+    fn = _compile_like_vllm(_per_row_linear(n, k, prequant), graphs)
+    fn(torch.randn(_TRACE_TOKENS, k, device="cuda", dtype=torch.bfloat16))
+
+    assert len(graphs) == 1
+    targets = [
+        node.target for node in graphs[0].graph.nodes if node.op == "call_function"
+    ]
+    op = (
+        torch.ops.vllm.rocm_mxfp8_dot_scaled_gemm
+        if prequant
+        else torch.ops.vllm.rocm_mxfp8_dot_scaled_linear
+    )
+    assert targets.count(op) == 1, targets
+    assert not any("triton_kernel_wrapper" in str(t) for t in targets), targets
+
+
+@pytest.mark.parametrize("prequant", [False, True], ids=["bf16", "mxfp8"])
+@pytest.mark.parametrize("n,k", QWEN3_TP2_SHAPES, ids=lambda v: str(v))
+@torch.inference_mode()
+def test_rocm_mxfp8_linear_tile_follows_runtime_tokens(monkeypatch, n, k, prequant):
+    """Compiled once at 8192 tokens, the linear still launches, at every runtime
+    token count, the fused-quant branch and tile eager picks for that count
+    (e.g. not the 8192-token tile on a 1-token decode), bit-exact with eager."""
+    torch.manual_seed(n)
+    linear = _per_row_linear(n, k, prequant)
+    fn = _compile_like_vllm(linear, [])
+    launches = _record_launches(monkeypatch)
+    fn(torch.randn(_TRACE_TOKENS, k, device="cuda", dtype=torch.bfloat16))
+
+    eager_launches = {}
+    for num_tokens in _RUNTIME_TOKENS:
+        x = torch.randn(num_tokens, k, device="cuda", dtype=torch.bfloat16)
+        launches.clear()
+        expected = linear(x)
+        eager_launches[num_tokens] = launches.copy()
+        launches.clear()
+        out = fn(x)
+        assert launches == eager_launches[num_tokens], f"M={num_tokens}"
+        assert torch.equal(out, expected), f"M={num_tokens}"
+    # The check above only means something if eager's choice depends on M.
+    assert eager_launches[1] != eager_launches[_TRACE_TOKENS]
+
+
 @pytest.mark.parametrize("num_rows", [1, 64, 65])
 @torch.inference_mode()
 def test_rocm_mxfp8_quantizer_matches_torch_on_degenerate_blocks(num_rows):
